@@ -10,7 +10,12 @@ entry resolves an A16W16 kid before entering the same exact path.
 ```python
 import torch
 
-from aiter.ops.opus import gemm_a16w16_opus, opus_bmm, opus_gemm
+from aiter.ops.opus import (
+    gemm_a16w16_opus,
+    gemm_a16w16_opus_deterministic_supported,
+    opus_bmm,
+    opus_gemm,
+)
 
 opus_gemm(  # XQ [M,K], WQ [N,K], Y [M,N]
     XQ,
@@ -43,6 +48,12 @@ opus_bmm(  # XQ [B,M,K], WQ [B,N,K], Y [B,M,N]
 # Retained A16W16 shape-driven API. An explicit kernelId wins; otherwise this
 # performs OPUS-only tuned lookup followed by the per-architecture heuristic.
 result = gemm_a16w16_opus(A, B, bias=None, dtype=torch.bfloat16)
+
+# Batch-invariant BF16 GEMM on gfx942: the bits of a row do not depend on M or
+# on the row position. Outside the probe's envelope the call raises
+# NotImplementedError.
+if gemm_a16w16_opus_deterministic_supported(A, B):
+    result = gemm_a16w16_opus(A, B, deterministic=True)
 ```
 
 For `opus_gemm` and `opus_bmm`, `kid` is mandatory. `Y` is caller-owned and is
@@ -89,6 +100,8 @@ aiter.gemm_a16w16
                   -> otherwise PyTorch
 
 gemm_a16w16_opus
+  -> deterministic=True -> gfx942 split-K family, split_k=2 -> local exact launcher
+                        -> outside the envelope: NotImplementedError
   -> explicit kernelId -> legacy requested-to-actual resolution
   -> otherwise OPUS-only tuned row -> the same compatibility resolution
   -> missing/invalid OPUS row -> per-arch OPUS heuristic
@@ -667,6 +680,35 @@ never redirect. To preserve the former shape-driven API, `gemm_a16w16_opus`
 maps `10210` to `10200` and `10213` to `10203` for a non-exact N. Kid `10216`
 has no FP32-workspace sibling and remains rejected.
 
+## Deterministic A16W16 GEMM (gfx942)
+
+`gemm_a16w16_opus(A, B, deterministic=True)` gives a row of the result the
+same bits for every M and every row position. A caller that batches rows then
+gets a batch-invariant result. The shape-driven path does not give this: its
+kernel and its split along K follow M.
+
+The deterministic launch is fixed:
+
+| M | Kernel | `split_k` |
+|---|---|---|
+| up to 256 | `splitk_legacy_512x64x128x64_2x4` | 2 |
+| above 256 | `splitk_legacy_512x128x128x64_2x4` | 2 |
+
+The two kernels differ in `B_M` only and give a row the same bits, so the M
+threshold does not change a result. The reduce sums the two FP32 partials and
+rounds once to BF16.
+
+`gemm_a16w16_opus_deterministic_supported(A, B, bias, dtype)` states the
+envelope: gfx942; BF16 `A [M,K]`, `B [N,K]` and output; 2D and contiguous; no
+bias; K a multiple of 64 and at least 256; A, B and the FP32 workspace below
+4 GiB each. Outside it `deterministic=True` raises `NotImplementedError`.
+`kernelId` and `splitK` must be None.
+
+A tuned row, a heuristic kid or a split that follows M must not reach this
+path. A new kernel or split for it needs a bit comparison with the present
+launch; `test_gfx942_deterministic_rows_do_not_follow_m` in
+`op_tests/test_opus_a16w16_gemm.py` checks the present one.
+
 ## MXFP8 BMM Torch workspace
 
 MXFP8 BMM follows the same ownership rule: Python either uses the caller's
@@ -780,7 +822,7 @@ skip on another architecture is not a pass for that target.
 | `__init__.py` | thin public `opus_gemm`/`opus_bmm` delegates and lazy `gemm_a16w16_opus` compatibility entry |
 | `dispatch.py` | public contract validation and strict exact-kid family routing |
 | `_arch.py` | per-explicit-device architecture/CU scalar cache |
-| `policy.py` | A16 tuned/heuristic candidate selection plus MXFP8 tuned CSV discovery, padded-M lookup, local-to-global kid normalization and heuristic fallback |
+| `policy.py` | A16 tuned/heuristic/deterministic candidate selection plus MXFP8 tuned CSV discovery, padded-M lookup, local-to-global kid normalization and heuristic fallback |
 | `launch_plan.py` | shared `WorkspaceSpec`, A16 exact-kid/split-K planning, and A8 family contract/MXFP8 BMM planning |
 | `gemm_op_a16w16_grouped.py` | gfx950 BF16 grouped GEMM entry points (M-grouped NT / NN / masked, K-grouped TN), host layout checks and their raw launch bindings |
 | `gemm_op_a8w8.py` | three non-MX A8 GEMM adapters, the legacy bpreshuffle tuner compatibility entry, MXFP8 BMM workspace materialization, and the unified `_launch_a8w8_backend` over four pybind raw bindings |

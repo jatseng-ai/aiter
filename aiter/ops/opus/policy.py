@@ -617,6 +617,79 @@ def resolve_a16w16_caller_candidate(
     )
 
 
+# ---- A16W16 deterministic candidate --------------------------------------
+# gfx942 BF16 GEMM whose row bits do not depend on M or on the row position:
+# one split-K kernel family with one split along K. The two kernels differ in
+# B_M only and give a row the same bits, so M may select between them.
+_GFX942_DETERMINISTIC_SPLIT_K = 2
+_GFX942_DETERMINISTIC_SMALL_M = 256
+_GFX942_DETERMINISTIC_SMALL_M_SYMBOL = (
+    "opus_gemm_gfx942_splitk_legacy_512x64x128x64_2x4_16x16x16_0x0x0"
+)
+_GFX942_DETERMINISTIC_SYMBOL = (
+    "opus_gemm_gfx942_splitk_legacy_512x128x128x64_2x4_16x16x16_0x0x0"
+)
+# Verified with whole K tiles only (B_K is 64 for both kernels).
+_GFX942_DETERMINISTIC_K_MULTIPLE = 64
+
+
+def resolve_a16w16_deterministic_candidate(
+    *,
+    arch: str,
+    M: int,
+    N: int,
+    K: int,
+    batch: int,
+    cu_num: int,
+    has_bias: bool,
+    input_dtype: object,
+    output_dtype: object,
+) -> A16W16LaunchPlan | None:
+    """Return the launch whose row bits do not depend on M, or None.
+
+    None means that the call is outside the deterministic envelope. The caller
+    must raise then, because a tuned row or a heuristic kid follows M.
+    """
+    arch = str(arch).lower().split(":", 1)[0]
+    if arch != GFX942 or batch != 1 or has_bias:
+        return None
+    if canonical_output_dtype(output_dtype) != "bf16_t":
+        return None
+    M, N, K = map(int, (M, N, K))
+    if min(M, N, K) <= 0 or K % _GFX942_DETERMINISTIC_K_MULTIPLE != 0:
+        return None
+    symbol = (
+        _GFX942_DETERMINISTIC_SMALL_M_SYMBOL
+        if M <= _GFX942_DETERMINISTIC_SMALL_M
+        else _GFX942_DETERMINISTIC_SYMBOL
+    )
+    try:
+        plan = _get_cached_a16w16_launch_plan(
+            arch,
+            M,
+            N,
+            K,
+            batch,
+            cu_num,
+            has_bias,
+            input_dtype,
+            output_dtype,
+            _gfx942_heuristic_kid_for_symbol(symbol, cu_num),
+            _GFX942_DETERMINISTIC_SPLIT_K,
+        )
+    except (RuntimeError, ValueError, OverflowError):
+        return None
+    # A short K lowers the split, and only this split is verified.
+    if plan.abi_split_k != _GFX942_DETERMINISTIC_SPLIT_K or plan.workspace_spec is None:
+        return None
+    # The kernels and the split-K reduce address A, B and the FP32 workspace
+    # with 32-bit byte counts.
+    workspace_bytes = 4 * math.prod(plan.workspace_spec.shape)
+    if max(2 * M * K, 2 * N * K, workspace_bytes) > _UINT32_MAX_BYTES:
+        return None
+    return plan
+
+
 # ---- gfx950 MXFP8 BMM tuned-row and heuristic policy ---------------------
 
 _TUNED_PERF_COLUMNS = ("us", "tflops", "bw", "errRatio")

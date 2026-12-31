@@ -1726,6 +1726,181 @@ def test_gfx942_compat_rejects_non_exact_n_bf16_workspace_kid_without_sibling(
         gemm_op_a16w16.gemm_a16w16_opus(A, B, kernelId=11, splitK=2)
 
 
+_GFX942_DETERMINISTIC_KERNELS = (
+    # the kernel for M <= 256, then the kernel above
+    "opus_gemm_gfx942_splitk_legacy_512x64x128x64_2x4_16x16x16_0x0x0",
+    "opus_gemm_gfx942_splitk_legacy_512x128x128x64_2x4_16x16x16_0x0x0",
+)
+
+
+def _capture_deterministic_opus_launch(monkeypatch, *, arch, tuned_config=None):
+    from aiter.ops.opus import gemm_op_a16w16
+
+    opus, calls = _capture_shape_driven_opus_launch(
+        monkeypatch, arch=arch, tuned_config=tuned_config
+    )
+    resolved = []
+
+    def fake_resolved(XQ, WQ, Y, bias, plan):
+        resolved.append((XQ, WQ, Y, bias, plan))
+        return Y
+
+    monkeypatch.setattr(gemm_op_a16w16, "_launch_a16w16_gemm_resolved", fake_resolved)
+    return opus, calls, resolved
+
+
+def test_gfx942_deterministic_selection_does_not_follow_shape(monkeypatch):
+    """deterministic=True launches one split-K family with split_k=2 for every M
+    and passes a tuned row by. Without the flag the tuned row is used as before."""
+    from aiter.ops.opus import policy
+    from csrc.opus_gemm.opus_gemm_common import get_kernel_instance
+
+    tuned_kid = policy._gfx942_heuristic_kid_for_symbol(
+        _GFX942_DETERMINISTIC_KERNELS[1], 304
+    )
+    opus, calls, resolved = _capture_deterministic_opus_launch(
+        monkeypatch, arch="gfx942", tuned_config={"solidx": tuned_kid, "splitK": 4}
+    )
+    B = torch.empty((1000, 2048), device="meta", dtype=torch.bfloat16)
+    sizes = (1, 2, 64, 256, 257, 512, 2048)
+    for M in sizes:
+        A = torch.empty((M, 2048), device="meta", dtype=torch.bfloat16)
+        assert opus.gemm_a16w16_opus_deterministic_supported(A, B)
+        Y = opus.gemm_a16w16_opus(A, B, deterministic=True)
+        assert tuple(Y.shape) == (M, 1000) and Y.dtype == torch.bfloat16
+    assert not calls
+    assert len(resolved) == len(sizes)
+    for M, (XQ, _, _, bias, plan) in zip(sizes, resolved):
+        instance = get_kernel_instance(
+            "gfx942", "a16w16", plan.resolved_kid, cu_num=304
+        )
+        assert instance.name == _GFX942_DETERMINISTIC_KERNELS[M > 256]
+        assert plan.abi_split_k == 2
+        assert bias is None and tuple(XQ.shape) == (M, 2048)
+
+    A = torch.empty((64, 2048), device="meta", dtype=torch.bfloat16)
+    opus.gemm_a16w16_opus(A, B)
+    opus.gemm_a16w16_opus(A, B, deterministic=False)
+    assert len(resolved) == len(sizes)
+    assert [(op, args["kid"], args["split_k"]) for op, *_, args in calls] == [
+        ("gemm", tuned_kid, 4)
+    ] * 2
+
+
+def test_gfx942_deterministic_rejects_outside_the_envelope(monkeypatch):
+    """Outside the envelope the probe is False, the call raises and nothing is
+    launched."""
+    opus, calls, resolved = _capture_deterministic_opus_launch(
+        monkeypatch, arch="gfx942"
+    )
+
+    def bf16(*shape):
+        return torch.empty(shape, device="meta", dtype=torch.bfloat16)
+
+    A, B = bf16(8, 2048), bf16(512, 2048)
+    assert opus.gemm_a16w16_opus_deterministic_supported(A, B)
+    rejected = (
+        # A, B, bias, output dtype
+        (A, B, None, torch.float32),
+        (A, B, torch.empty((512,), device="meta", dtype=torch.float32), None),
+        (bf16(2, 8, 2048), bf16(2, 512, 2048), None, None),
+        # padded rows: K-contiguous, but not contiguous
+        (bf16(8, 2112)[:, :2048], B, None, None),
+        # K is not a multiple of 64
+        (bf16(8, 2000), bf16(512, 2000), None, None),
+        # three K tiles lower the split to 1
+        (bf16(8, 192), bf16(512, 192), None, None),
+        # the FP32 workspace reaches 4 GiB
+        (bf16(2048, 2048), bf16(262144, 2048), None, None),
+    )
+    for a, b, bias, dtype in rejected:
+        dtype = torch.bfloat16 if dtype is None else dtype
+        assert not opus.gemm_a16w16_opus_deterministic_supported(a, b, bias, dtype)
+        with pytest.raises(NotImplementedError):
+            opus.gemm_a16w16_opus(a, b, bias, dtype, deterministic=True)
+    assert opus.gemm_a16w16_opus_deterministic_supported(
+        bf16(1920, 2048), bf16(262144, 2048)
+    )
+    with pytest.raises(ValueError, match="kernelId and splitK"):
+        opus.gemm_a16w16_opus(A, B, kernelId=4, deterministic=True)
+    with pytest.raises(ValueError, match="kernelId and splitK"):
+        opus.gemm_a16w16_opus(A, B, splitK=2, deterministic=True)
+    assert not calls and not resolved
+
+
+@pytest.mark.parametrize("arch", ("gfx950", "gfx1250"))
+def test_deterministic_a16w16_gemm_is_gfx942_only(monkeypatch, arch):
+    opus, calls, resolved = _capture_deterministic_opus_launch(monkeypatch, arch=arch)
+    A = torch.empty((8, 2048), device="meta", dtype=torch.bfloat16)
+    B = torch.empty((512, 2048), device="meta", dtype=torch.bfloat16)
+    assert not opus.gemm_a16w16_opus_deterministic_supported(A, B)
+    with pytest.raises(NotImplementedError, match="deterministic"):
+        opus.gemm_a16w16_opus(A, B, deterministic=True)
+    assert not calls and not resolved
+
+
+@pytest.mark.parametrize(("N", "K"), ((1000, 2048), (2048, 4096)))
+def test_gfx942_deterministic_rows_do_not_follow_m(N, K):
+    """On hardware a row has the same bits for every M and row position and with
+    either kernel of the family, within half a BF16 unit of the exact product."""
+    if _runtime_arch() != "gfx942":
+        pytest.skip("requires gfx942 hardware")
+    from aiter.ops import opus
+    from aiter.ops.opus import policy
+
+    torch.manual_seed(418)
+    rows = 2048
+    A = torch.randn((rows, K), device="cuda", dtype=torch.bfloat16)
+    B = (0.02 * torch.randn((N, K), device="cuda", dtype=torch.float32)).to(
+        torch.bfloat16
+    )
+
+    def bits(tensor):
+        return tensor.contiguous().view(torch.int16)
+
+    assert opus.gemm_a16w16_opus_deterministic_supported(A, B)
+    whole = opus.gemm_a16w16_opus(A, B, deterministic=True)
+    for M in (1, 2, 5, 16, 33, 64, 130, 512, 2048):
+        for start in sorted({0, 7, rows - M}):
+            if start + M > rows:
+                continue
+            part = opus.gemm_a16w16_opus(A[start : start + M], B, deterministic=True)
+            assert torch.equal(bits(part), bits(whole[start : start + M])), (
+                f"rows {start} to {start + M - 1} computed with M={M} differ "
+                f"from their bits in the {rows}-row call"
+            )
+
+    _, cu_num = _device_arch_and_cu(A.device)
+    for M in (64, 512):
+        for name in _GFX942_DETERMINISTIC_KERNELS:
+            Y = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+            opus_gemm(
+                A[:M],
+                B,
+                Y,
+                family="a16w16",
+                kid=policy._gfx942_heuristic_kid_for_symbol(name, cu_num),
+                split_k=2,
+            )
+            assert torch.equal(
+                bits(Y), bits(whole[:M])
+            ), f"{name} with M={M} differs from the deterministic call"
+
+    # One rounding to BF16 (8 significand bits) of the FP32 sum. The slack
+    # covers the FP32 accumulation of the kernel.
+    exact = A.double() @ B.double().transpose(0, 1)
+    spacing = torch.exp2(torch.floor(torch.log2(exact.abs().clamp_min(1e-30))) - 7)
+    slack = float(exact.abs().max()) * 2.0**-14
+    error = (whole.double() - exact).abs()
+    assert bool((error <= 0.5 * spacing + slack).all()), (
+        "the deterministic result is more than half a BF16 unit from the exact "
+        f"product: largest excess {float((error - 0.5 * spacing).max()):.3e}"
+    )
+
+    with pytest.raises(NotImplementedError):
+        opus.gemm_a16w16_opus(A[:4], B, dtype=torch.float32, deterministic=True)
+
+
 def test_legacy_a16w16_tune_routes_to_family_executor(monkeypatch):
     from aiter.ops import deepgemm
     from aiter.ops.opus import gemm_op_a16w16

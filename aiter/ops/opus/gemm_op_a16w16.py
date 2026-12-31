@@ -501,6 +501,79 @@ def _warn_invalid_a16w16_tuned_row(message: str) -> None:
     logger.warning(message)
 
 
+def _a16w16_deterministic_plan(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    bias: torch.Tensor | None,
+    output_dtype: torch.dtype,
+):
+    """Return ``(plan, None)`` for a call that ``deterministic=True`` covers,
+    else ``(None, reason)``."""
+    if not isinstance(A, torch.Tensor) or not isinstance(B, torch.Tensor):
+        return None, "A and B must be tensors"
+    if A.dim() != 2 or B.dim() != 2:
+        return None, (
+            "A [M,K] and B [N,K] must be 2D, got shapes "
+            f"{tuple(A.shape)} and {tuple(B.shape)}"
+        )
+    if (
+        A.dtype != torch.bfloat16
+        or B.dtype != torch.bfloat16
+        or output_dtype != torch.bfloat16
+    ):
+        return None, (
+            "A, B and the output must be bf16, got "
+            f"{A.dtype}, {B.dtype} and {output_dtype}"
+        )
+    if bias is not None:
+        return None, "a bias is not supported"
+    if not A.is_contiguous() or not B.is_contiguous():
+        return None, "A and B must be contiguous"
+    if A.device != B.device or A.shape[1] != B.shape[1]:
+        return None, "A and B must be on one device and have the same K"
+    try:
+        arch, cu_num = _device_arch_and_cu(A.device)
+    except RuntimeError as exc:
+        return None, str(exc)
+    from .policy import resolve_a16w16_deterministic_candidate
+
+    M, K = map(int, A.shape)
+    N = int(B.shape[0])
+    plan = resolve_a16w16_deterministic_candidate(
+        arch=arch,
+        M=M,
+        N=N,
+        K=K,
+        batch=1,
+        cu_num=cu_num,
+        has_bias=False,
+        input_dtype=A.dtype,
+        output_dtype=output_dtype,
+    )
+    if plan is None:
+        return None, (
+            f"no deterministic launch for arch={arch}, cu_num={cu_num}, "
+            f"shape=(M={M}, N={N}, K={K})"
+        )
+    return plan, None
+
+
+def gemm_a16w16_opus_deterministic_supported(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.bfloat16,
+) -> bool:
+    """Whether ``gemm_a16w16_opus(A, B, bias, dtype, deterministic=True)`` runs
+    this call.
+
+    The envelope: gfx942; bf16 ``A [M,K]``, ``B [N,K]`` and output; 2D and
+    contiguous; no bias; K a multiple of 64 and at least 256; A, B and the
+    FP32 split-K workspace below 4 GiB each.
+    """
+    return _a16w16_deterministic_plan(A, B, bias, dtype)[0] is not None
+
+
 def gemm_a16w16_opus(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -510,14 +583,36 @@ def gemm_a16w16_opus(
     kernelId: int | None = None,
     splitK: int | None = None,
     out: torch.Tensor | None = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Shape-driven A16W16 compatibility API over the exact-kid launchers.
 
     An explicit ``kernelId`` wins over tuned lookup. Explicit and tuned ids
     still pass through legacy requested-to-actual compatibility resolution;
     a missing or invalid tuned row uses the migrated architecture heuristic.
+
+    With ``deterministic=True`` a row of the result has the same bits for
+    every M and every row position. The kernel and the split along K then do
+    not follow the shape: ``kernelId`` and ``splitK`` must be None, and a call
+    outside the envelope of :func:`gemm_a16w16_opus_deterministic_supported`
+    raises ``NotImplementedError``. It never falls back to the shape-driven
+    selection.
     """
     XQ, WQ, Y, is_gemm = _prepare_shape_driven_a16w16(A, B, bias, dtype, out)
+    if deterministic:
+        if kernelId is not None or splitK is not None:
+            raise ValueError(
+                "gemm_a16w16_opus(deterministic=True) selects the kernel and "
+                "the split; kernelId and splitK must be None"
+            )
+        plan, reason = _a16w16_deterministic_plan(A, B, bias, dtype)
+        if plan is None:
+            raise NotImplementedError(
+                f"gemm_a16w16_opus(deterministic=True) does not support: {reason}"
+            )
+        return _launch_a16w16_gemm_resolved(
+            XQ.squeeze(0), WQ.squeeze(0), Y.squeeze(0), None, plan
+        )
     from .policy import (
         lookup_a16w16_opus_config,
         resolve_a16w16_heuristic_candidate,

@@ -107,8 +107,13 @@ def gemm_a16w16_opus(
     kernelId: int | None = None,
     splitK: int | None = None,
     out: Tensor | None = None,
+    deterministic: bool = False,
 ) -> Tensor:
-    """Run the legacy shape-driven A16W16 OPUS selection path."""
+    """Run the legacy shape-driven A16W16 OPUS selection path.
+
+    ``deterministic=True`` runs the batch-invariant gfx942 launch in its place:
+    see :func:`gemm_a16w16_opus_deterministic_supported`.
+    """
     from .gemm_op_a16w16 import gemm_a16w16_opus as _impl
 
     return _impl(
@@ -119,7 +124,22 @@ def gemm_a16w16_opus(
         kernelId=kernelId,
         splitK=splitK,
         out=out,
+        deterministic=deterministic,
     )
+
+
+def gemm_a16w16_opus_deterministic_supported(
+    A: Tensor,
+    B: Tensor,
+    bias: Tensor | None = None,
+    dtype: torch.dtype = torch.bfloat16,
+) -> bool:
+    """Whether ``gemm_a16w16_opus(A, B, bias, dtype, deterministic=True)`` runs
+    this call: gfx942, bf16 in and out, 2D contiguous ``A [M,K]`` and
+    ``B [N,K]``, no bias, K a multiple of 64 and at least 256."""
+    from .gemm_op_a16w16 import gemm_a16w16_opus_deterministic_supported as _impl
+
+    return _impl(A, B, bias, dtype)
 
 
 def gemm_a16w16_layout_opus(
@@ -195,6 +215,7 @@ __all__ = [
     "gemm_a8w8_mxfp8_opus",
     "gemm_a16w16_layout_opus",
     "gemm_a16w16_opus",
+    "gemm_a16w16_opus_deterministic_supported",
     "gemm_afp4wfp4_opus",
     "get_mk_alignment_for_contiguous_layout",
     "grouped_bf16_gemm_nn",
