@@ -48,7 +48,8 @@ rules are in [`configs/AGENTS.md`](configs/AGENTS.md).
 13. In GEMM configs, use only `M_LEQ_<x>` keys and `"any"` for M buckets.
     The unified attention table `attn_2d_deterministic` (gfx950 and gfx942 Triton) has only
     an `"any"` entry. Deterministic prefill uses it for every batch, so do not
-    tune it per shape. See
+    tune it per shape. On gfx942, deterministic decode uses it too, with the
+    `DECODE_BLOCK_M` and `DECODE_NUM_STAGES` keys of the entry. See
     [Unified attention](configs/AGENTS.md#unified-attention).
 14. Use `autotune_configs()` for every `@triton.autotune` config list.
 15. Put `kpack` only in gfx942 configs.

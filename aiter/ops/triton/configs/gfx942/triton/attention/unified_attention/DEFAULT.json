@@ -360,7 +360,9 @@
       "SPLIT_UNMASKED_LOOP": false,
       "num_warps": 4,
       "num_stages": 1,
-      "waves_per_eu": 2
+      "waves_per_eu": 2,
+      "DECODE_BLOCK_M": 32,
+      "DECODE_NUM_STAGES": 3
     }
   }
 }

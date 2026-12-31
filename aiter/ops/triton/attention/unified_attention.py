@@ -177,6 +177,10 @@ _DETERMINISTIC_PREFILL_ARCHS = ("gfx950", "gfx942")
 # exceeds the 64 KiB LDS above 256. Compared with max(head_size, head_size_v), the
 # config lookup's D axis.
 _DETERMINISTIC_PREFILL_MAX_HEAD_SIZE = {"gfx942": 128}
+# Archs where a deterministic decode batch (max_seqlen_q == 1) takes the
+# attn_2d_deterministic entry, for the calls that deterministic prefill supports.
+# A one-token row then has the same bits in a decode batch and on the prefill schedule.
+_DETERMINISTIC_DECODE_MATCHES_PREFILL_ARCHS = ("gfx942",)
 
 
 def _deterministic_unsupported(
@@ -263,7 +267,8 @@ def unified_attention_deterministic_supported(
 
     Each path is batch-invariant on its own. A batch with max_seqlen_q > 1 runs every
     row, also a one-token row, on the prefill schedule, so that row's bits equal its
-    bits in other prefill batches, not in a decode-only batch.
+    bits in other prefill batches. They equal its bits in a decode-only batch only
+    where unified_attention_deterministic_decode_matches_prefill() is True.
     """
     given = [h for h in (head_size, head_size_v) if h is not None]
     return not _deterministic_unsupported(
@@ -276,6 +281,18 @@ def unified_attention_deterministic_supported(
         position_biases=use_alibi_slopes or use_qq_bias,
         head_size=max(given) if given else None,
     )
+
+
+def unified_attention_deterministic_decode_matches_prefill() -> bool:
+    """Whether, with deterministic=True, a one-token row has the same bits in a
+    decode-only batch (max_seqlen_q == 1) as on the prefill schedule (a batch with
+    max_seqlen_q > 1). It holds for the calls that
+    unified_attention_deterministic_supported(prefill=True, ...) accepts.
+
+    Where it is False, an extend batch must set max_seqlen_q >= 2 to keep its
+    one-token rows on the prefill schedule.
+    """
+    return DEVICE_ARCH in _DETERMINISTIC_DECODE_MATCHES_PREFILL_ARCHS
 
 
 def _is_gluon_available():
@@ -999,6 +1016,9 @@ def unified_attention(
     Each path is batch-invariant on its own. A batch with max_seqlen_q > 1 runs all
     rows on the prefill schedule, also its one-token rows. Thus a one-token row has
     the same bits in every such batch, but other bits than in a decode-only batch.
+    On gfx942 the two paths agree: a decode batch of a call that deterministic
+    prefill supports takes the prefill config, and an extend batch needs no
+    max_seqlen_q floor (see unified_attention_deterministic_decode_matches_prefill).
     Deterministic prefill does not split the KV range. On gfx950 its kernel time is
     up to 1.3x that of deterministic=False for one long full-attention prompt (32k
     tokens), and about 0.9x with a 128-token sliding window. On gfx942 about
@@ -1600,12 +1620,41 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
         )
 
 
+def _deterministic_decode_on_prefill_config(params: _UAParams) -> bool:
+    # Only a call that deterministic prefill supports has prefill bits to match.
+    return (
+        params.deterministic
+        and params.all_decode
+        and DEVICE_ARCH in _DETERMINISTIC_DECODE_MATCHES_PREFILL_ARCHS
+        and not _deterministic_unsupported(
+            prefill=True,
+            q_dtype=params.q_dtype,
+            kv_dtypes=(params.kv_cache_dtype, params.v_cache_dtype),
+            shuffled_kv_cache=params.shuffled_kv_cache,
+            backend="triton",
+            bidirectional_query_block=params.bidirectional_query_block,
+            position_biases=params.use_alibi_slopes or params.use_qq_bias,
+            head_size=max(params.head_size, params.head_size_v),
+        )
+    )
+
+
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
     op = "attn_2d"
-    if params.deterministic and not params.all_decode:
+    decode_on_prefill_config = _deterministic_decode_on_prefill_config(params)
+    if params.deterministic and (not params.all_decode or decode_on_prefill_config):
         op = "attn_2d_deterministic"
     config = get_unified_attention_config(op, params, backend="triton")
+    # The deterministic entry's decode launch. These two keys do not change the
+    # bits of a row.
+    decode_block_m = config.pop("DECODE_BLOCK_M", None)
+    decode_num_stages = config.pop("DECODE_NUM_STAGES", None)
+    if decode_on_prefill_config:
+        if decode_block_m is not None:
+            config["BLOCK_M"] = decode_block_m
+        if decode_num_stages is not None:
+            config["num_stages"] = decode_num_stages
     if params.bidirectional_query_block:
         config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(

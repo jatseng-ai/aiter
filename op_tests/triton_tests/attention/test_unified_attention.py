@@ -19,6 +19,7 @@ from aiter.ops.triton.attention.unified_attention import (
     _is_gluon_available,
     is_2d_gluon_available,
     unified_attention,
+    unified_attention_deterministic_decode_matches_prefill,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.shuffle import shuffle_scale_batched, shuffle_weight
@@ -4613,6 +4614,16 @@ def test_triton_unified_attn_deterministic_supported(monkeypatch) -> None:
     assert supported(use_alibi_slopes=True, use_qq_bias=True)
 
 
+def test_triton_unified_attn_deterministic_decode_matches_prefill_probe(
+    monkeypatch,
+) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    for arch, matches in (("gfx942", True), ("gfx950", False), ("gfx90a", False)):
+        monkeypatch.setattr(ua, "DEVICE_ARCH", arch)
+        assert ua.unified_attention_deterministic_decode_matches_prefill() is matches
+
+
 def test_triton_unified_attn_deterministic_prefill_rejects_large_head_size_gfx942(
     monkeypatch,
 ) -> None:
@@ -4780,7 +4791,8 @@ def test_triton_unified_attn_deterministic_prefill_negative_scores(key_value) ->
 def test_triton_unified_attn_deterministic_one_token_row_per_path() -> None:
     """A one-token row has the same bits in every decode-only batch, and the same
     bits in every batch that also holds a prefill row (max_seqlen_q > 1, the
-    prefill schedule). The two paths may differ from each other (docstring)."""
+    prefill schedule). The two paths may differ from each other, except where
+    unified_attention_deterministic_decode_matches_prefill() is True."""
     device, block_size, kv_len = "cuda", 16, 600
     num_blocks = 4 * ((kv_len + block_size - 1) // block_size)
     torch.manual_seed(0)
@@ -4818,6 +4830,8 @@ def test_triton_unified_attn_deterministic_one_token_row_per_path() -> None:
     )
     assert _same_bits(mixed_a, mixed_b)
     torch.testing.assert_close(mixed_a, decode_alone, atol=2e-2, rtol=2e-2)
+    if unified_attention_deterministic_decode_matches_prefill():
+        assert _same_bits(mixed_a, decode_alone)
 
 
 @requires_det_prefill
@@ -5055,6 +5069,111 @@ def test_triton_unified_attn_deterministic_prefill(
                 f"the prompt's last {total - cached} rows at position {pos} of {bs} "
                 "differ from the whole prompt"
             )
+
+
+@pytest.mark.skipif(
+    not unified_attention_deterministic_decode_matches_prefill(),
+    reason="deterministic decode has its own launch config on this arch",
+)
+@pytest.mark.parametrize(
+    "block_size,num_heads,head_size,sliding_window,use_sinks",
+    [
+        (16, (32, 4), 128, None, False),
+        (32, (32, 4), 128, None, False),
+        (64, (32, 4), 128, None, False),
+        (16, (32, 4), 128, 1024, False),
+        (64, (32, 4), 128, 1024, False),
+        (16, (64, 8), 64, 128, True),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_deterministic_decode_matches_prefill(
+    block_size, num_heads, head_size, sliding_window, use_sinks
+) -> None:
+    """With deterministic=True a token of a prompt has the same bits in a
+    decode-only batch (max_seqlen_q == 1) as in the prefill of the whole prompt:
+    alone, among decode batchmates of other prompts, and beside a prefill row."""
+    rng = random.Random(0)
+    torch.manual_seed(0)
+    device, total = "cuda", 1500
+    num_query_heads, num_kv_heads = num_heads
+    num_blocks = 2 * 4096 // block_size
+    key_cache = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    value_cache = torch.randn_like(key_cache)
+    sinks = (
+        torch.randn(num_query_heads, dtype=torch.float32, device=device)
+        if use_sinks
+        else None
+    )
+    window_size = (sliding_window - 1, 0) if sliding_window else (-1, -1)
+
+    def pages(n):
+        return torch.randint(
+            0,
+            num_blocks,
+            ((n + block_size - 1) // block_size,),
+            dtype=torch.int32,
+            device=device,
+        )
+
+    def queries(n):
+        return torch.randn(
+            n, num_query_heads, head_size, dtype=torch.bfloat16, device=device
+        )
+
+    def run(parts):
+        # max_seqlen_q is the longest part: 1 runs a decode batch
+        return _prefill_batch(
+            parts, key_cache, value_cache, window_size, sinks, min_seqlen_q=1
+        )
+
+    q, blocks = queries(total), pages(total)
+    whole = run([(q, total, blocks)])[0]
+
+    def token(pos):
+        return (q[pos : pos + 1], pos + 1, blocks)
+
+    positions = sorted(
+        {0, 1, block_size - 1, block_size, total - 1, *rng.sample(range(total), 12)}
+    )
+    for pos in positions:
+        alone = run([token(pos)])[0]
+        assert _same_bits(
+            alone, whole[pos : pos + 1]
+        ), f"token {pos} decoded alone differs from its row in the whole prefill"
+    assert _same_bits(run([token(positions[-1])])[0], whole[-1:]), "a repeat differs"
+    for bs in (2, 8, 33, 128):
+        slots = [rng.choice(positions) if i % 2 == 0 else None for i in range(bs)]
+        parts = []
+        for pos in slots:
+            if pos is None:
+                n = rng.randrange(1, 4096)
+                parts.append((queries(1), n, pages(n)))
+            else:
+                parts.append(token(pos))
+        out = run(parts)
+        for i, pos in enumerate(slots):
+            if pos is not None:
+                assert _same_bits(out[i], whole[pos : pos + 1]), (
+                    f"token {pos} at position {i} of a decode batch of {bs} "
+                    "differs from its row in the whole prefill"
+                )
+    mate_len = 300
+    out = run(
+        [token(pos) for pos in positions[:4]]
+        + [(queries(mate_len), mate_len, pages(mate_len))]
+    )
+    for i, pos in enumerate(positions[:4]):
+        assert _same_bits(
+            out[i], whole[pos : pos + 1]
+        ), f"token {pos} beside a prefill row differs from the whole prefill"
 
 
 @pytest.mark.parametrize(
